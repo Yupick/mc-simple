@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     
     # RCON
+    RCON_HOST: str = "127.0.0.1"
+    RCON_PORT: int = 25575
     RCON_PASSWORD: str = ""
     
     # Base de datos

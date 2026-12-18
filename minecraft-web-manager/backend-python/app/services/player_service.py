@@ -36,11 +36,15 @@ class PlayerService:
                             max_players = int(line.split('=')[1].strip())
                             break
             
-            return {
+            rcon_max = result.get("max", 0)
+            response = {
                 "online": result.get("online", 0),
-                "max": max_players,
+                "max": rcon_max or max_players,
                 "players": result.get("players", [])
             }
+            if result.get("error"):
+                response["error"] = result["error"]
+            return response
         except Exception as e:
             return {"online": 0, "max": 20, "players": [], "error": str(e)}
     

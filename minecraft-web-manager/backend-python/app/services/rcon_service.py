@@ -1,6 +1,7 @@
 """Servicio para gestión de comandos RCON en el servidor Minecraft"""
 import asyncio
-from typing import Optional, List, Dict
+import re
+from typing import Dict
 from mcrcon import MCRcon
 from pathlib import Path
 from app.core.config import settings
@@ -10,23 +11,33 @@ class RCONService:
     """Servicio para ejecutar comandos RCON en el servidor Minecraft"""
     
     def __init__(self):
-        self.host = "127.0.0.1"
-        self.port = 25575  # Puerto RCON por defecto
-        self.password = self._get_rcon_password()
+        self.host = settings.RCON_HOST
+        self.port = settings.RCON_PORT
+        self.password = settings.RCON_PASSWORD or self._get_rcon_password()
+
+    def _read_property(self, key: str) -> str:
+        props_file = Path(settings.SERVER_PATH) / "server.properties"
+        if not props_file.exists():
+            return ""
+        try:
+            for line in props_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith(f"{key}="):
+                    return line.split("=", 1)[1].strip()
+        except OSError:
+            return ""
+        return ""
+
+    def refresh_connection_settings(self) -> None:
+        self.host = settings.RCON_HOST
+        try:
+            self.port = int(self._read_property("rcon.port") or settings.RCON_PORT)
+        except (TypeError, ValueError):
+            self.port = settings.RCON_PORT
+        self.password = settings.RCON_PASSWORD or self._read_property("rcon.password") or "admin123"
     
     def _get_rcon_password(self) -> str:
         """Obtener la contraseña RCON desde server.properties"""
-        try:
-            props_file = Path(settings.SERVER_PATH) / "server.properties"
-            if props_file.exists():
-                with open(props_file, 'r') as f:
-                    for line in f:
-                        if line.startswith('rcon.password='):
-                            return line.split('=', 1)[1].strip()
-            # Contraseña por defecto si no se encuentra
-            return "admin123"
-        except Exception:
-            return "admin123"
+        return self._read_property("rcon.password") or "admin123"
     
     async def execute_command(self, command: str) -> str:
         """
@@ -38,12 +49,15 @@ class RCONService:
         Returns:
             Respuesta del servidor
         """
+        self.refresh_connection_settings()
         try:
-            with MCRcon(self.host, self.password, port=self.port) as mcr:
-                response = mcr.command(command)
-                return response
+            return await asyncio.to_thread(self._execute_command, command)
         except Exception as e:
             raise Exception(f"Error ejecutando comando RCON: {str(e)}")
+
+    def _execute_command(self, command: str) -> str:
+        with MCRcon(self.host, self.password, port=self.port) as mcr:
+            return mcr.command(command)
     
     async def list_players(self) -> Dict[str, any]:
         """
@@ -54,26 +68,31 @@ class RCONService:
         """
         try:
             response = await self.execute_command("list")
-            # Respuesta típica: "There are 2 of a max of 20 players online: Steve, Alex"
-            
-            if "There are" in response:
-                parts = response.split(":")
-                count_part = parts[0]
-                online = int(count_part.split()[2])
-                
-                if len(parts) > 1 and parts[1].strip():
-                    players = [p.strip() for p in parts[1].split(",")]
-                else:
-                    players = []
-                
-                return {
-                    "online": online,
-                    "players": players
-                }
-            
-            return {"online": 0, "players": []}
-        except Exception:
-            return {"online": 0, "players": []}
+            return self.parse_list_response(response)
+        except Exception as e:
+            return {"online": 0, "max": 0, "players": [], "error": str(e)}
+
+    @staticmethod
+    def parse_list_response(response: str) -> Dict[str, object]:
+        match = re.search(
+            r"There are (\d+) of a max of (\d+) players online(?:\:\s*(.*))?",
+            response,
+            re.IGNORECASE,
+        )
+        if not match:
+            match = re.search(
+                r"There are (\d+) of (\d+) players online(?:\:\s*(.*))?",
+                response,
+                re.IGNORECASE,
+            )
+        if not match:
+            return {"online": 0, "max": 0, "players": [], "error": "Formato de respuesta RCON no reconocido"}
+
+        online = int(match.group(1))
+        max_players = int(match.group(2))
+        names = match.group(3) if match.lastindex >= 3 else ""
+        players = [name.strip() for name in names.split(",") if name.strip()] if names else []
+        return {"online": online, "max": max_players, "players": players}
     
     async def kick_player(self, username: str, reason: str = "") -> bool:
         """
