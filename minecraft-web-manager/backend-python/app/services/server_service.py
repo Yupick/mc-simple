@@ -3,11 +3,13 @@ import json
 import os
 import re
 import psutil
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Dict, Any, Optional
 from app.core.config import settings
 from app.services.bash_service import bash_service
+from app.services.rcon_service import rcon_service
 
 
 class ServerService:
@@ -53,7 +55,7 @@ class ServerService:
             if version_file.exists():
                 with open(version_file, 'r') as f:
                     data = json.load(f)
-                    current_version = data.get('currentVersion', '')
+                    current_version = data.get('currentVersion') or data.get('full') or data.get('version') or ''
                     
                     # Parsear "1.21.8-60-29c8822 (MC: 1.21.8)"
                     if current_version:
@@ -72,6 +74,43 @@ class ServerService:
                         }
         except Exception as e:
             print(f"Error leyendo versión: {e}")
+
+        for log_file in (
+            self.server_path / "logs" / "latest.log",
+            self.server_path / "logs" / "paper-version.log",
+        ):
+            if not log_file.exists():
+                continue
+            try:
+                log_text = log_file.read_text(encoding="utf-8", errors="replace")
+                match = re.search(r"This server is running ([^ ]+) version ([^ ]+)", log_text)
+                if match:
+                    minecraft_match = re.search(r"\(MC:\s*([^)]+)\)", log_text)
+                    minecraft = minecraft_match.group(1).strip() if minecraft_match else "Desconocida"
+                    paper = match.group(2).rstrip(",)")
+                    return {
+                        "paper": paper,
+                        "minecraft": minecraft,
+                        "full": f"{paper} (MC: {minecraft})",
+                    }
+            except Exception:
+                pass
+
+        for jar_file in sorted(self.server_path.glob("*.jar")):
+            match = re.search(
+                r"(?:paper[-_]?)?([0-9]+(?:\.[0-9]+){1,2})(?:[-_]([0-9]+))?",
+                jar_file.name,
+                re.IGNORECASE,
+            )
+            if match:
+                minecraft = match.group(1)
+                build = match.group(2)
+                paper = f"{minecraft}-{build}" if build else minecraft
+                return {
+                    "paper": paper,
+                    "minecraft": minecraft,
+                    "full": f"{paper} (MC: {minecraft})",
+                }
         
         return {"paper": "Desconocida", "minecraft": "Desconocida", "full": "Desconocida"}
 
@@ -174,23 +213,17 @@ class ServerService:
                 status["cpu"] = process.cpu_percent(interval=0.1)
                 
                 # Uptime
-                status["uptime"] = int(psutil.boot_time() - process.create_time())
+                status["uptime"] = max(0, int(time.time() - process.create_time()))
                 
-                # Jugadores (via RCON - solo si mcrcon disponible)
+                # Jugadores via RCON
                 try:
-                    # Verificar si mcrcon está instalado antes de intentar usarlo
-                    import shutil
-                    if shutil.which("mcrcon"):
-                        result = await bash_service.rcon_command("list")
-                        if result["success"]:
-                            # Parsear "There are X of Y players online"
-                            output = result["stdout"]
-                            if "of" in output:
-                                parts = output.split()
-                                status["players"]["online"] = int(parts[2])
-                                status["players"]["max"] = int(parts[4])
-                except Exception:
-                    pass
+                    result = await rcon_service.list_players()
+                    status["players"]["online"] = result.get("online", 0)
+                    status["players"]["max"] = result.get("max", 0) or status["players"]["max"]
+                    if result.get("error"):
+                        status["rcon_error"] = result["error"]
+                except Exception as error:
+                    status["rcon_error"] = str(error)
                 
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 status["running"] = False
